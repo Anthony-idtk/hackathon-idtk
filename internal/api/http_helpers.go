@@ -66,6 +66,10 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusGone, "expired", "resource or credential expired")
 	case errors.Is(err, domain.ErrRateLimited):
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many attempts")
+	case errors.Is(err, domain.ErrServiceUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "required service not configured")
+	case errors.Is(err, domain.ErrUpstreamUnavailable):
+		writeError(w, http.StatusBadGateway, "upstream_unavailable", "identity verification service unavailable")
 	default:
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 	}

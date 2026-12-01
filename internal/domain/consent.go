@@ -1,10 +1,32 @@
 package domain
 
 import (
+	"crypto/subtle"
 	"fmt"
 	"strings"
 	"time"
 )
+
+// ValidateSignupCompleteAttempt checks that a pending signup exists, is not yet completed,
+// matches the issued signup token hash, has not expired, and has a verified profile.
+func ValidateSignupCompleteAttempt(acct Account, signupTokenHash string, now time.Time) error {
+	if acct.SignupCompleted {
+		return fmt.Errorf("%w: account signup already completed", ErrConflict)
+	}
+	if !acct.VerificationStatus {
+		return fmt.Errorf("%w: account not verified", ErrForbidden)
+	}
+	if acct.SignupTokenHash == nil || acct.SignupExpiresAt == nil {
+		return fmt.Errorf("%w: no active signup session", ErrInvalidCredentials)
+	}
+	if subtle.ConstantTimeCompare([]byte(*acct.SignupTokenHash), []byte(signupTokenHash)) != 1 {
+		return fmt.Errorf("%w: invalid signup token", ErrInvalidCredentials)
+	}
+	if !now.Before(*acct.SignupExpiresAt) {
+		return fmt.Errorf("%w: signup token expired", ErrExpired)
+	}
+	return nil
+}
 
 // EffectiveConsentStatus returns EXPIRED when a PENDING request has passed its expiry time.
 func EffectiveConsentStatus(req ConsentRequest, now time.Time) ConsentStatus {

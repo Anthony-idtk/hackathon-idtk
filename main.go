@@ -12,12 +12,14 @@ import (
 
 	"github.com/Antoinejr/hackathon-backend/internal/api"
 	"github.com/Antoinejr/hackathon-backend/internal/db"
+	"github.com/Antoinejr/hackathon-backend/internal/identiko"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/joho/godotenv"
 )
 
-// Compile-time check ensuring SQLStore satisfies the HTTP API's Store interface.
+// Compile-time checks ensuring concrete implementations satisfy API interfaces.
 var _ api.Store = (*db.SQLStore)(nil)
+var _ api.IdentityVerifier = (*identiko.Client)(nil)
 
 func main() {
 	// Load .env if present; ignore missing file so process-level env vars work in containers/prod.
@@ -68,13 +70,16 @@ func main() {
 	cfg := api.DefaultConfig()
 	cfg.AuthHost = os.Getenv("AUTH_HOST")
 
+	idClient := identiko.NewClient(os.Getenv("IDENTIKO_API_URL"), os.Getenv("IDENTIKO_API_KEY"))
+
 	srvAPI := api.Api{
-		Store:          store,
-		SignInLimiter:  api.NewMemoryRateLimiter(10, time.Minute),
-		OfflineLimiter: api.NewMemoryRateLimiter(15, time.Minute),
-		Clock:          time.Now,
-		Rand:           rand.Reader,
-		Config:         cfg,
+		Store:            store,
+		IdentityVerifier: idClient,
+		SignInLimiter:    api.NewMemoryRateLimiter(10, time.Minute),
+		OfflineLimiter:   api.NewMemoryRateLimiter(15, time.Minute),
+		Clock:            time.Now,
+		Rand:             rand.Reader,
+		Config:           cfg,
 	}
 
 	s := srvAPI.Server(port)

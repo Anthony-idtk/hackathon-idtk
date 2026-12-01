@@ -15,6 +15,9 @@ import (
 // Store defines the persistence contract required by the HTTP API handlers.
 type Store interface {
 	ConsumeSignInCodeAndCreateSession(ctx context.Context, p domain.SignInParams) (*domain.Device, *domain.Account, error)
+	UpsertPendingSignup(ctx context.Context, acct domain.Account, signupTokenHash string, signupExpiresAt, now time.Time) error
+	CompleteSignupAndCreateSession(ctx context.Context, p domain.CompleteSignupParams) (*domain.Device, *domain.Account, error)
+	AuthenticatePasswordAndCreateSession(ctx context.Context, p domain.PasswordSignInParams) (*domain.Device, *domain.Account, error)
 	GetSessionContext(ctx context.Context, tokenHash string) (*domain.SessionContext, error)
 	RevokeSessionAndDevice(ctx context.Context, tokenHash string, now time.Time) error
 	GetConsentRequestByID(ctx context.Context, requestID string) (*domain.ConsentRequest, error)
@@ -23,6 +26,11 @@ type Store interface {
 	CreateOfflineChallenge(ctx context.Context, lagID, deviceID, browserSessionID, serviceID string, expiresAt, now time.Time, genChallenge func() (string, error)) (*domain.OfflineChallenge, error)
 	VerifyAndConsumeOfflineChallenge(ctx context.Context, lagID, deviceID, challenge, responseCode string, now time.Time) (*domain.OfflineChallenge, error)
 	RecordAuditEvent(ctx context.Context, ev domain.AuditEvent) error
+}
+
+// IdentityVerifier validates a LagID against the external identity registry (Identiko).
+type IdentityVerifier interface {
+	LookupByLagID(ctx context.Context, lagID string) (*domain.Account, error)
 }
 
 // RateLimiter restricts repeated sensitive operations per key within a window.
@@ -34,6 +42,7 @@ type RateLimiter interface {
 // NOTE: Populate these from environment variables in main.go (e.g. AUTH_HOST, SESSION_TTL).
 type Config struct {
 	SessionTTL          time.Duration
+	SignupTokenTTL      time.Duration
 	NonceTTL            time.Duration
 	OfflineChallengeTTL time.Duration
 	RequestTimeout      time.Duration
@@ -43,6 +52,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		SessionTTL:          24 * time.Hour,
+		SignupTokenTTL:      10 * time.Minute,
 		NonceTTL:            2 * time.Minute,
 		OfflineChallengeTTL: 2 * time.Minute,
 		RequestTimeout:      12 * time.Second,
@@ -50,12 +60,13 @@ func DefaultConfig() Config {
 }
 
 type Api struct {
-	Store          Store
-	SignInLimiter  RateLimiter
-	OfflineLimiter RateLimiter
-	Clock          func() time.Time
-	Rand           io.Reader
-	Config         Config
+	Store            Store
+	IdentityVerifier IdentityVerifier
+	SignInLimiter    RateLimiter
+	OfflineLimiter   RateLimiter
+	Clock            func() time.Time
+	Rand             io.Reader
+	Config           Config
 }
 
 func (a *Api) now() time.Time {
@@ -77,6 +88,9 @@ func (a *Api) cfg() Config {
 	c := a.Config
 	if c.SessionTTL <= 0 {
 		c.SessionTTL = def.SessionTTL
+	}
+	if c.SignupTokenTTL <= 0 {
+		c.SignupTokenTTL = def.SignupTokenTTL
 	}
 	if c.NonceTTL <= 0 {
 		c.NonceTTL = def.NonceTTL
@@ -107,7 +121,9 @@ func (a *Api) Routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", a.greeting_handler)
 
-	// Mobile app contract endpoints (Sections 1-4, 6)
+	// Mobile app contract endpoints (Sections 1-4, 6) and two-step signup
+	mux.HandleFunc("POST /api/auth/signup/start", a.withSensitiveHeaders(a.signupStartHandler))
+	mux.HandleFunc("POST /api/auth/signup/complete", a.withSensitiveHeaders(a.signupCompleteHandler))
 	mux.HandleFunc("POST /api/auth/sign-in", a.withSensitiveHeaders(a.signInHandler))
 	mux.HandleFunc("GET /api/consent/requests/{id}", a.withSensitiveHeaders(a.getConsentRequestHandler))
 	mux.HandleFunc("POST /api/consent/requests/{id}/challenge", a.withSensitiveHeaders(a.createConsentChallengeHandler))

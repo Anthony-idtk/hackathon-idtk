@@ -306,6 +306,170 @@ func (m *memoryStore) RecordAuditEvent(ctx context.Context, ev domain.AuditEvent
 	return nil
 }
 
+func (m *memoryStore) UpsertPendingSignup(ctx context.Context, acct domain.Account, signupTokenHash string, signupExpiresAt, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if existing, ok := m.accounts[acct.LagID]; ok && existing.SignupCompleted {
+		return domain.ErrConflict
+	}
+	acct.SignupCompleted = false
+	acct.SignupTokenHash = &signupTokenHash
+	acct.SignupExpiresAt = &signupExpiresAt
+	acct.UpdatedAt = now
+	if acct.CreatedAt.IsZero() {
+		acct.CreatedAt = now
+	}
+	m.accounts[acct.LagID] = acct
+	return nil
+}
+
+func (m *memoryStore) CompleteSignupAndCreateSession(ctx context.Context, p domain.CompleteSignupParams) (*domain.Device, *domain.Account, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	acct, ok := m.accounts[p.LagID]
+	if !ok {
+		return nil, nil, domain.ErrNotFound
+	}
+	if err := domain.ValidateSignupCompleteAttempt(acct, p.SignupTokenHash, p.Now); err != nil {
+		return nil, nil, err
+	}
+	for _, other := range m.accounts {
+		if other.LagID != p.LagID && other.Username != nil && strings.EqualFold(*other.Username, p.Username) {
+			return nil, nil, domain.ErrConflict
+		}
+	}
+
+	acct.Username = &p.Username
+	acct.PasswordHash = &p.PasswordHash
+	acct.SignupCompleted = true
+	acct.SignupTokenHash = nil
+	acct.SignupExpiresAt = nil
+	acct.UpdatedAt = p.Now
+	m.accounts[acct.LagID] = acct
+
+	dev := m.provisionOrRotateDeviceLocked(acct.LagID, p.DeviceID, p.OnlineKeyHex, p.OfflineKeyHex, p.Now)
+
+	m.nextID++
+	m.sessions[p.TokenHash] = domain.Session{
+		ID:        m.nextID,
+		TokenHash: p.TokenHash,
+		LagID:     acct.LagID,
+		DeviceID:  dev.DeviceID,
+		ExpiresAt: p.SessionExpiresAt,
+		CreatedAt: p.Now,
+	}
+	return &dev, &acct, nil
+}
+
+func (m *memoryStore) AuthenticatePasswordAndCreateSession(ctx context.Context, p domain.PasswordSignInParams) (*domain.Device, *domain.Account, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var (
+		acct  domain.Account
+		found bool
+	)
+	if p.Username != "" {
+		for _, a := range m.accounts {
+			if a.Username != nil && strings.EqualFold(*a.Username, p.Username) {
+				acct = a
+				found = true
+				break
+			}
+		}
+	} else {
+		acct, found = m.accounts[p.LagID]
+	}
+	if !found || !acct.SignupCompleted || acct.PasswordHash == nil || !domain.VerifyPassword(*acct.PasswordHash, p.Password) {
+		return nil, nil, domain.ErrInvalidCredentials
+	}
+	if !acct.VerificationStatus {
+		return nil, nil, domain.ErrForbidden
+	}
+
+	dev := m.provisionOrRotateDeviceLocked(acct.LagID, p.FallbackDeviceID, p.OnlineKeyHex, p.OfflineKeyHex, p.Now)
+
+	m.nextID++
+	m.sessions[p.TokenHash] = domain.Session{
+		ID:        m.nextID,
+		TokenHash: p.TokenHash,
+		LagID:     acct.LagID,
+		DeviceID:  dev.DeviceID,
+		ExpiresAt: p.SessionExpiresAt,
+		CreatedAt: p.Now,
+	}
+	return &dev, &acct, nil
+}
+
+func (m *memoryStore) provisionOrRotateDeviceLocked(lagID, newDeviceID, onlineKeyHex, offlineKeyHex string, now time.Time) domain.Device {
+	var dev domain.Device
+	var found bool
+	for _, d := range m.devices {
+		if d.LagID == lagID {
+			dev = d
+			found = true
+			break
+		}
+	}
+	if !found {
+		dev = domain.Device{
+			DeviceID:      newDeviceID,
+			LagID:         lagID,
+			OnlineKeyHex:  onlineKeyHex,
+			OfflineKeyHex: offlineKeyHex,
+			KeyVersion:    1,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+		m.devices[dev.DeviceID] = dev
+		return dev
+	}
+
+	for tokHash, sess := range m.sessions {
+		if sess.DeviceID == dev.DeviceID && sess.RevokedAt == nil {
+			revAt := now
+			sess.RevokedAt = &revAt
+			m.sessions[tokHash] = sess
+		}
+	}
+	for nHash, n := range m.consentNonces {
+		if n.DeviceID == dev.DeviceID && n.ConsumedAt == nil {
+			cAt := now
+			n.ConsumedAt = &cAt
+			m.consentNonces[nHash] = n
+		}
+	}
+	dev.OnlineKeyHex = onlineKeyHex
+	dev.OfflineKeyHex = offlineKeyHex
+	dev.KeyVersion++
+	dev.RevokedAt = nil
+	dev.UpdatedAt = now
+	m.devices[dev.DeviceID] = dev
+	return dev
+}
+
+type fakeIdentityVerifier struct {
+	records map[string]domain.Account
+	errByID map[string]error
+}
+
+func (f *fakeIdentityVerifier) LookupByLagID(ctx context.Context, lagID string) (*domain.Account, error) {
+	if err, ok := f.errByID[lagID]; ok {
+		return nil, err
+	}
+	acct, ok := f.records[lagID]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	if !acct.VerificationStatus {
+		return nil, domain.ErrForbidden
+	}
+	copyAcct := acct
+	return &copyAcct, nil
+}
+
 func setupTestServer(t *testing.T) (*Api, *memoryStore, *time.Time) {
 	t.Helper()
 	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -340,13 +504,35 @@ func setupTestServer(t *testing.T) (*Api, *memoryStore, *time.Time) {
 		KeyVersion: 1,
 	}
 
+	verifier := &fakeIdentityVerifier{
+		records: map[string]domain.Account{
+			"LAG100002": {
+				LagID:              "LAG100002",
+				FirstName:          "Chinedu",
+				LastName:           "Okafor",
+				DateOfBirth:        "2001-09-22",
+				PhoneNumber:        "+2348021234567",
+				Email:              "chinedu.okafor@mail.com",
+				VerificationStatus: true,
+			},
+			"LAG-UNVERIFIED": {
+				LagID:              "LAG-UNVERIFIED",
+				FirstName:          "Unverified",
+				LastName:           "User",
+				DateOfBirth:        "1999-01-01",
+				VerificationStatus: false,
+			},
+		},
+	}
+
 	a := &Api{
-		Store:          store,
-		SignInLimiter:  NewMemoryRateLimiter(5, time.Minute),
-		OfflineLimiter: NewMemoryRateLimiter(10, time.Minute),
-		Clock:          func() time.Time { return now },
-		Rand:           rand.Reader,
-		Config:         DefaultConfig(),
+		Store:            store,
+		IdentityVerifier: verifier,
+		SignInLimiter:    NewMemoryRateLimiter(5, time.Minute),
+		OfflineLimiter:   NewMemoryRateLimiter(10, time.Minute),
+		Clock:            func() time.Time { return now },
+		Rand:             rand.Reader,
+		Config:           DefaultConfig(),
 	}
 	return a, store, &now
 }
@@ -737,5 +923,113 @@ func TestWrongAPICallsFallbackToJSON(t *testing.T) {
 	var errBody apiErrorResponse
 	if err := json.Unmarshal(wrongMethod.Body.Bytes(), &errBody); err != nil || errBody.Code != "not_found" {
 		t.Fatalf("unexpected wrong method JSON body: %s", wrongMethod.Body.String())
+	}
+}
+
+func TestTwoStepSignupAndPasswordSignIn(t *testing.T) {
+	a, store, now := setupTestServer(t)
+	h := a.Routes()
+
+	// Unverified Identiko profile -> 403
+	unverRec := doReq(t, h, http.MethodPost, "/api/auth/signup/start", "", map[string]string{
+		"lag_id": "LAG-UNVERIFIED",
+	})
+	if unverRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unverified profile, got %d: %s", unverRec.Code, unverRec.Body.String())
+	}
+
+	// Unknown LagID -> 404
+	missingRec := doReq(t, h, http.MethodPost, "/api/auth/signup/start", "", map[string]string{
+		"lag_id": "LAG-DOES-NOT-EXIST",
+	})
+	if missingRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown LagID, got %d: %s", missingRec.Code, missingRec.Body.String())
+	}
+
+	// Pass 1: valid LagID -> 200 with signup_token + incomplete user persisted
+	startRec := doReq(t, h, http.MethodPost, "/api/auth/signup/start", "", map[string]string{
+		"lag_id": "LAG100002",
+	})
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on signup start, got %d: %s", startRec.Code, startRec.Body.String())
+	}
+	var startResp domain.SignupStartResult
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("unmarshal signup start: %v", err)
+	}
+	if !domain.IsLowerHex(startResp.SignupToken, 64) || startResp.Profile.LagID != "LAG100002" {
+		t.Fatalf("unexpected signup start response: %+v", startResp)
+	}
+	if store.accounts["LAG100002"].SignupCompleted {
+		t.Fatalf("expected account to remain incomplete until Pass 2")
+	}
+
+	// Wrong signup_token on Pass 2 -> 401
+	badTokenRec := doReq(t, h, http.MethodPost, "/api/auth/signup/complete", "", map[string]string{
+		"lag_id":       "LAG100002",
+		"signup_token": strings.Repeat("00", 32),
+		"username":     "chinedu.okafor",
+		"password":     "CorrectHorseBattery1!",
+	})
+	if badTokenRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong signup token, got %d: %s", badTokenRec.Code, badTokenRec.Body.String())
+	}
+
+	// Pass 2: complete signup -> 200 with SignInResult
+	completeRec := doReq(t, h, http.MethodPost, "/api/auth/signup/complete", "", map[string]string{
+		"lag_id":       "LAG100002",
+		"signup_token": startResp.SignupToken,
+		"username":     "Chinedu.Okafor",
+		"password":     "CorrectHorseBattery1!",
+	})
+	if completeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on signup complete, got %d: %s", completeRec.Code, completeRec.Body.String())
+	}
+	var signInResp domain.SignInResult
+	if err := json.Unmarshal(completeRec.Body.Bytes(), &signInResp); err != nil {
+		t.Fatalf("unmarshal signup complete: %v", err)
+	}
+	if signInResp.Token == "" || signInResp.DeviceID == "" || signInResp.OnlineKey == signInResp.OfflineKey {
+		t.Fatalf("invalid SignInResult after signup complete: %+v", signInResp)
+	}
+	if !store.accounts["LAG100002"].SignupCompleted {
+		t.Fatalf("expected SignupCompleted=true after Pass 2")
+	}
+
+	// Re-running Pass 1 on already-completed LagID -> 409 Conflict
+	*now = now.Add(2 * time.Minute)
+	dupStart := doReq(t, h, http.MethodPost, "/api/auth/signup/start", "", map[string]string{
+		"lag_id": "LAG100002",
+	})
+	if dupStart.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when starting signup on completed account, got %d", dupStart.Code)
+	}
+
+	// Sign in with username + wrong password -> 401
+	badPwRec := doReq(t, h, http.MethodPost, "/api/auth/sign-in", "", map[string]string{
+		"username": "chinedu.okafor",
+		"password": "WrongPassword123",
+	})
+	if badPwRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong password, got %d", badPwRec.Code)
+	}
+
+	// Sign in with username + password -> 200 (rotates session/keys)
+	*now = now.Add(5 * time.Second)
+	loginUserRec := doReq(t, h, http.MethodPost, "/api/auth/sign-in", "", map[string]string{
+		"username": "chinedu.okafor",
+		"password": "CorrectHorseBattery1!",
+	})
+	if loginUserRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on username+password sign-in, got %d: %s", loginUserRec.Code, loginUserRec.Body.String())
+	}
+
+	// Sign in with lag_id + password -> 200
+	loginLagRec := doReq(t, h, http.MethodPost, "/api/auth/sign-in", "", map[string]string{
+		"lag_id":   "LAG100002",
+		"password": "CorrectHorseBattery1!",
+	})
+	if loginLagRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on lag_id+password sign-in, got %d: %s", loginLagRec.Code, loginLagRec.Body.String())
 	}
 }

@@ -7,13 +7,15 @@ import (
 
 // Domain-level sentinel errors mapped to HTTP status codes by the transport layer.
 var (
-	ErrMalformedInput     = errors.New("malformed input")
-	ErrInvalidCredentials = errors.New("invalid credentials")
-	ErrForbidden          = errors.New("forbidden")
-	ErrNotFound           = errors.New("not found")
-	ErrConflict           = errors.New("conflicting state")
-	ErrExpired            = errors.New("expired")
-	ErrRateLimited        = errors.New("rate limited")
+	ErrMalformedInput      = errors.New("malformed input")
+	ErrInvalidCredentials  = errors.New("invalid credentials")
+	ErrForbidden           = errors.New("forbidden")
+	ErrNotFound            = errors.New("not found")
+	ErrConflict            = errors.New("conflicting state")
+	ErrExpired             = errors.New("expired")
+	ErrRateLimited         = errors.New("rate limited")
+	ErrServiceUnavailable  = errors.New("service unavailable")
+	ErrUpstreamUnavailable = errors.New("upstream service unavailable")
 )
 
 type ConsentStatus string
@@ -72,6 +74,11 @@ type Account struct {
 	PhoneNumber        string
 	Email              string
 	VerificationStatus bool
+	Username           *string
+	PasswordHash       *string
+	SignupCompleted    bool
+	SignupTokenHash    *string
+	SignupExpiresAt    *time.Time
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 }
@@ -236,5 +243,37 @@ type DecideConsentParams struct {
 	Decision      ConsentDecision
 	ProofHex      string
 	Now           time.Time
+}
+
+type CompleteSignupParams struct {
+	LagID            string
+	SignupTokenHash  string
+	Username         string
+	PasswordHash     string
+	DeviceID         string
+	TokenHash        string
+	OnlineKeyHex     string
+	OfflineKeyHex    string
+	SessionExpiresAt time.Time
+	Now              time.Time
+}
+
+type PasswordSignInParams struct {
+	Username         string
+	LagID            string
+	Password         string
+	FallbackDeviceID string
+	TokenHash        string
+	OnlineKeyHex     string
+	OfflineKeyHex    string
+	SessionExpiresAt time.Time
+	Now              time.Time
+}
+
+type SignupStartResult struct {
+	LagID       string  `json:"lag_id"`
+	SignupToken string  `json:"signup_token"`
+	ExpiresAt   string  `json:"expires_at"`
+	Profile     Profile `json:"profile"`
 }
 

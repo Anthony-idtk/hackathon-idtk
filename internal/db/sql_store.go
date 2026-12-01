@@ -711,6 +711,321 @@ func (s *SQLStore) RecordAuditEvent(ctx context.Context, ev domain.AuditEvent) e
 	return nil
 }
 
+// UpsertPendingSignup creates or refreshes an incomplete account from a verified Identiko profile
+// and binds a short-lived signup token hash. Returns ErrConflict if signup is already completed.
+func (s *SQLStore) UpsertPendingSignup(
+	ctx context.Context,
+	acct domain.Account,
+	signupTokenHash string,
+	signupExpiresAt, now time.Time,
+) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin signup start tx: %w", err)
+	}
+	defer rollbackQuietly(tx)
+
+	const checkSQL = `SELECT signup_completed FROM accounts WHERE lag_id = $1 FOR UPDATE`
+	var completed bool
+	err = tx.QueryRowContext(ctx, checkSQL, acct.LagID).Scan(&completed)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check account signup state: %w", err)
+	}
+	if err == nil && completed {
+		return domain.ErrConflict
+	}
+
+	const upsertSQL = `
+		INSERT INTO accounts (
+			lag_id, first_name, middle_name, last_name, date_of_birth,
+			phone_number, email, verification_status, signup_completed,
+			signup_token_hash, signup_expires_at, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9, $10, $11, $11)
+		ON CONFLICT (lag_id) DO UPDATE
+		SET first_name = EXCLUDED.first_name,
+		    middle_name = EXCLUDED.middle_name,
+		    last_name = EXCLUDED.last_name,
+		    date_of_birth = EXCLUDED.date_of_birth,
+		    phone_number = EXCLUDED.phone_number,
+		    email = EXCLUDED.email,
+		    verification_status = EXCLUDED.verification_status,
+		    signup_token_hash = EXCLUDED.signup_token_hash,
+		    signup_expires_at = EXCLUDED.signup_expires_at,
+		    updated_at = EXCLUDED.updated_at
+		WHERE accounts.signup_completed = FALSE`
+
+	res, err := tx.ExecContext(
+		ctx, upsertSQL,
+		acct.LagID, acct.FirstName, acct.MiddleName, acct.LastName, acct.DateOfBirth,
+		acct.PhoneNumber, acct.Email, acct.VerificationStatus,
+		signupTokenHash, signupExpiresAt, now,
+	)
+	if err != nil {
+		return fmt.Errorf("upsert pending signup: %w", err)
+	}
+	if rows, err := res.RowsAffected(); err != nil || rows != 1 {
+		return domain.ErrConflict
+	}
+
+	if err := insertAuditLogTx(ctx, tx, domain.AuditEvent{
+		EventType:  "SIGNUP_STARTED",
+		LagID:      &acct.LagID,
+		Outcome:    "SUCCESS",
+		DetailJSON: "{}",
+		CreatedAt:  now,
+	}); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit signup start tx: %w", err)
+	}
+	return nil
+}
+
+// CompleteSignupAndCreateSession validates the pending signup token, sets username/password,
+// provisions or rotates a device with fresh online/offline keys, and creates a bearer session.
+func (s *SQLStore) CompleteSignupAndCreateSession(ctx context.Context, p domain.CompleteSignupParams) (*domain.Device, *domain.Account, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin signup complete tx: %w", err)
+	}
+	defer rollbackQuietly(tx)
+
+	const selectAcctSQL = `
+		SELECT
+			lag_id, first_name, middle_name, last_name, TO_CHAR(date_of_birth, 'YYYY-MM-DD'),
+			phone_number, email, verification_status, username, password_hash,
+			signup_completed, signup_token_hash, signup_expires_at, created_at, updated_at
+		FROM accounts
+		WHERE lag_id = $1
+		FOR UPDATE`
+
+	var acct domain.Account
+	err = tx.QueryRowContext(ctx, selectAcctSQL, p.LagID).Scan(
+		&acct.LagID, &acct.FirstName, &acct.MiddleName, &acct.LastName, &acct.DateOfBirth,
+		&acct.PhoneNumber, &acct.Email, &acct.VerificationStatus, &acct.Username, &acct.PasswordHash,
+		&acct.SignupCompleted, &acct.SignupTokenHash, &acct.SignupExpiresAt, &acct.CreatedAt, &acct.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("select account for signup completion: %w", err)
+	}
+
+	if err := domain.ValidateSignupCompleteAttempt(acct, p.SignupTokenHash, p.Now); err != nil {
+		return nil, nil, err
+	}
+
+	const completeAcctSQL = `
+		UPDATE accounts
+		SET username = $1,
+		    password_hash = $2,
+		    signup_completed = TRUE,
+		    signup_token_hash = NULL,
+		    signup_expires_at = NULL,
+		    updated_at = $3
+		WHERE lag_id = $4 AND signup_completed = FALSE`
+	res, err := tx.ExecContext(ctx, completeAcctSQL, p.Username, p.PasswordHash, p.Now, acct.LagID)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, nil, domain.ErrConflict
+		}
+		return nil, nil, fmt.Errorf("update account credentials: %w", err)
+	}
+	if rows, err := res.RowsAffected(); err != nil || rows != 1 {
+		return nil, nil, domain.ErrConflict
+	}
+
+	acct.Username = &p.Username
+	acct.PasswordHash = &p.PasswordHash
+	acct.SignupCompleted = true
+	acct.SignupTokenHash = nil
+	acct.SignupExpiresAt = nil
+	acct.UpdatedAt = p.Now
+
+	device, err := provisionOrRotateDeviceTx(ctx, tx, acct.LagID, p.DeviceID, p.OnlineKeyHex, p.OfflineKeyHex, p.Now)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	const insertSessionSQL = `
+		INSERT INTO sessions (token_hash, lag_id, device_id, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5)`
+	if _, err := tx.ExecContext(ctx, insertSessionSQL, p.TokenHash, acct.LagID, device.DeviceID, p.SessionExpiresAt, p.Now); err != nil {
+		return nil, nil, fmt.Errorf("insert signup session: %w", err)
+	}
+
+	if err := insertAuditLogTx(ctx, tx, domain.AuditEvent{
+		EventType:  "SIGNUP_COMPLETED",
+		LagID:      &acct.LagID,
+		DeviceID:   &device.DeviceID,
+		Outcome:    "SUCCESS",
+		DetailJSON: "{}",
+		CreatedAt:  p.Now,
+	}); err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("commit signup complete tx: %w", err)
+	}
+	return device, &acct, nil
+}
+
+// AuthenticatePasswordAndCreateSession verifies username or LagID + password, rotates device keys,
+// revokes obsolete sessions on that device, and creates a new hashed bearer session.
+func (s *SQLStore) AuthenticatePasswordAndCreateSession(ctx context.Context, p domain.PasswordSignInParams) (*domain.Device, *domain.Account, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("begin password sign-in tx: %w", err)
+	}
+	defer rollbackQuietly(tx)
+
+	const selectByUsernameSQL = `
+		SELECT
+			lag_id, first_name, middle_name, last_name, TO_CHAR(date_of_birth, 'YYYY-MM-DD'),
+			phone_number, email, verification_status, username, password_hash,
+			signup_completed, signup_token_hash, signup_expires_at, created_at, updated_at
+		FROM accounts
+		WHERE LOWER(username) = LOWER($1)
+		FOR UPDATE`
+
+	const selectByLagIDSQL = `
+		SELECT
+			lag_id, first_name, middle_name, last_name, TO_CHAR(date_of_birth, 'YYYY-MM-DD'),
+			phone_number, email, verification_status, username, password_hash,
+			signup_completed, signup_token_hash, signup_expires_at, created_at, updated_at
+		FROM accounts
+		WHERE lag_id = $1
+		FOR UPDATE`
+
+	var row *sql.Row
+	if p.Username != "" {
+		row = tx.QueryRowContext(ctx, selectByUsernameSQL, p.Username)
+	} else {
+		row = tx.QueryRowContext(ctx, selectByLagIDSQL, p.LagID)
+	}
+
+	var acct domain.Account
+	err = row.Scan(
+		&acct.LagID, &acct.FirstName, &acct.MiddleName, &acct.LastName, &acct.DateOfBirth,
+		&acct.PhoneNumber, &acct.Email, &acct.VerificationStatus, &acct.Username, &acct.PasswordHash,
+		&acct.SignupCompleted, &acct.SignupTokenHash, &acct.SignupExpiresAt, &acct.CreatedAt, &acct.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, domain.ErrInvalidCredentials
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("select account for password sign-in: %w", err)
+	}
+
+	if !acct.SignupCompleted || acct.PasswordHash == nil || !domain.VerifyPassword(*acct.PasswordHash, p.Password) {
+		return nil, nil, domain.ErrInvalidCredentials
+	}
+	if !acct.VerificationStatus {
+		return nil, nil, domain.ErrForbidden
+	}
+
+	device, err := provisionOrRotateDeviceTx(ctx, tx, acct.LagID, p.FallbackDeviceID, p.OnlineKeyHex, p.OfflineKeyHex, p.Now)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	const insertSessionSQL = `
+		INSERT INTO sessions (token_hash, lag_id, device_id, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5)`
+	if _, err := tx.ExecContext(ctx, insertSessionSQL, p.TokenHash, acct.LagID, device.DeviceID, p.SessionExpiresAt, p.Now); err != nil {
+		return nil, nil, fmt.Errorf("insert password session: %w", err)
+	}
+
+	if err := insertAuditLogTx(ctx, tx, domain.AuditEvent{
+		EventType:  "SIGN_IN_PASSWORD",
+		LagID:      &acct.LagID,
+		DeviceID:   &device.DeviceID,
+		Outcome:    "SUCCESS",
+		DetailJSON: "{}",
+		CreatedAt:  p.Now,
+	}); err != nil {
+		return nil, nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("commit password sign-in tx: %w", err)
+	}
+	return device, &acct, nil
+}
+
+func provisionOrRotateDeviceTx(ctx context.Context, tx *sql.Tx, lagID, newDeviceID, onlineKeyHex, offlineKeyHex string, now time.Time) (*domain.Device, error) {
+	const selectDeviceSQL = `
+		SELECT device_id, key_version, created_at
+		FROM devices
+		WHERE lag_id = $1
+		ORDER BY created_at DESC
+		LIMIT 1
+		FOR UPDATE`
+
+	var dev domain.Device
+	err := tx.QueryRowContext(ctx, selectDeviceSQL, lagID).Scan(&dev.DeviceID, &dev.KeyVersion, &dev.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		const insertDeviceSQL = `
+			INSERT INTO devices (device_id, lag_id, online_key_hex, offline_key_hex, key_version, revoked_at, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, 1, NULL, $5, $5)`
+		if _, err := tx.ExecContext(ctx, insertDeviceSQL, newDeviceID, lagID, onlineKeyHex, offlineKeyHex, now); err != nil {
+			return nil, fmt.Errorf("insert device: %w", err)
+		}
+		return &domain.Device{
+			DeviceID:      newDeviceID,
+			LagID:         lagID,
+			OnlineKeyHex:  onlineKeyHex,
+			OfflineKeyHex: offlineKeyHex,
+			KeyVersion:    1,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("select device: %w", err)
+	}
+
+	const revokeSessionsSQL = `
+		UPDATE sessions
+		SET revoked_at = $1
+		WHERE device_id = $2 AND revoked_at IS NULL`
+	if _, err := tx.ExecContext(ctx, revokeSessionsSQL, now, dev.DeviceID); err != nil {
+		return nil, fmt.Errorf("revoke obsolete sessions: %w", err)
+	}
+
+	const revokeNoncesSQL = `
+		UPDATE consent_nonces
+		SET consumed_at = $1
+		WHERE device_id = $2 AND consumed_at IS NULL`
+	if _, err := tx.ExecContext(ctx, revokeNoncesSQL, now, dev.DeviceID); err != nil {
+		return nil, fmt.Errorf("revoke obsolete nonces: %w", err)
+	}
+
+	const rotateSQL = `
+		UPDATE devices
+		SET online_key_hex = $1,
+		    offline_key_hex = $2,
+		    key_version = key_version + 1,
+		    revoked_at = NULL,
+		    updated_at = $3
+		WHERE device_id = $4`
+	if _, err := tx.ExecContext(ctx, rotateSQL, onlineKeyHex, offlineKeyHex, now, dev.DeviceID); err != nil {
+		return nil, fmt.Errorf("rotate device keys: %w", err)
+	}
+
+	dev.LagID = lagID
+	dev.OnlineKeyHex = onlineKeyHex
+	dev.OfflineKeyHex = offlineKeyHex
+	dev.KeyVersion++
+	dev.RevokedAt = nil
+	dev.UpdatedAt = now
+	return &dev, nil
+}
+
 func insertAuditLogTx(ctx context.Context, tx *sql.Tx, ev domain.AuditEvent) error {
 	const query = `
 		INSERT INTO audit_logs (event_type, lag_id, device_id, request_id, outcome, detail_json, created_at)

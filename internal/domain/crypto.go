@@ -10,7 +10,29 @@ import (
 	"io"
 	"strconv"
 	"strings"
+
+	"golang.org/x/crypto/bcrypt"
 )
+
+// HashPassword hashes a plaintext password with bcrypt.
+func HashPassword(password string) (string, error) {
+	if err := ValidatePassword(password); err != nil {
+		return "", err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", fmt.Errorf("hash password: %w", err)
+	}
+	return string(hash), nil
+}
+
+// VerifyPassword verifies a plaintext password against a stored bcrypt hash.
+func VerifyPassword(passwordHash, password string) bool {
+	if passwordHash == "" || password == "" || len(password) > 72 {
+		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)) == nil
+}
 
 // HashSHA256Hex computes the lowercase hex SHA-256 digest of input.
 func HashSHA256Hex(input string) string {

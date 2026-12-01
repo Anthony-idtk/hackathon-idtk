@@ -50,6 +50,37 @@ func ValidateLagID(lagID string) error {
 	return nil
 }
 
+// ValidateUsername validates and normalizes a signup/login username (3..32 chars of [a-zA-Z0-9_.-]).
+func ValidateUsername(username string) (string, error) {
+	if len(username) < 3 || len(username) > 32 || strings.TrimSpace(username) != username {
+		return "", fmt.Errorf("%w: username must be 3-32 characters without surrounding whitespace", ErrMalformedInput)
+	}
+	for i := 0; i < len(username); i++ {
+		c := username[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '_' && c != '.' && c != '-' {
+			return "", fmt.Errorf("%w: username contains invalid characters", ErrMalformedInput)
+		}
+	}
+	return strings.ToLower(username), nil
+}
+
+// ValidatePassword validates password length bounds compatible with bcrypt (8..72 bytes).
+func ValidatePassword(password string) error {
+	if len(password) < 8 || len(password) > 72 {
+		return fmt.Errorf("%w: password must be between 8 and 72 bytes", ErrMalformedInput)
+	}
+	return nil
+}
+
+// ValidateSignupToken validates the 64-lowercase-hex temporary signup token.
+func ValidateSignupToken(token string) error {
+	if !IsLowerHex(token, SecretKeyHexLen) {
+		return fmt.Errorf("%w: signup_token must be 64 lowercase hex characters", ErrMalformedInput)
+	}
+	return nil
+}
+
 // ValidateSignInInput validates LagID and the 64-hex-character one-time sign-in code.
 func ValidateSignInInput(lagID, signInCode string) (string, error) {
 	if err := ValidateLagID(lagID); err != nil {
