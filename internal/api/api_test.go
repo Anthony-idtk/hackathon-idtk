@@ -700,3 +700,42 @@ func TestConsentDenyNonceExpiryAndDeviceMismatch(t *testing.T) {
 		t.Fatalf("expected DENIED status, got %s", denyDTO.Status)
 	}
 }
+
+func TestWrongAPICallsFallbackToJSON(t *testing.T) {
+	a, _, _ := setupTestServer(t)
+	h := a.Routes()
+
+	// Exact root still returns Hello World.
+	rootRec := doReq(t, h, http.MethodGet, "/", "", nil)
+	if rootRec.Code != http.StatusOK || rootRec.Body.String() != "Hello World" {
+		t.Fatalf("expected 200 Hello World on /, got %d %q", rootRec.Code, rootRec.Body.String())
+	}
+
+	// Unknown GET route under /api must return JSON 404, NOT 200 Hello World.
+	getWrong := doReq(t, h, http.MethodGet, "/api/unknown/route", "", nil)
+	if getWrong.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown GET route, got %d: %s", getWrong.Code, getWrong.Body.String())
+	}
+	if ct := getWrong.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("expected JSON content type on 404 fallback, got %q", ct)
+	}
+
+	// Unknown POST route must return JSON 404.
+	postWrong := doReq(t, h, http.MethodPost, "/api/unknown/route", "", map[string]any{})
+	if postWrong.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown POST route, got %d: %s", postWrong.Code, postWrong.Body.String())
+	}
+
+	// Wrong HTTP method on known route must also fall back to JSON 404 (not 200 Hello World).
+	wrongMethod := doReq(t, h, http.MethodGet, "/api/auth/sign-in", "", nil)
+	if wrongMethod.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on wrong method, got %d: %s", wrongMethod.Code, wrongMethod.Body.String())
+	}
+	if ct := wrongMethod.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("expected JSON content type on wrong method fallback, got %q", ct)
+	}
+	var errBody apiErrorResponse
+	if err := json.Unmarshal(wrongMethod.Body.Bytes(), &errBody); err != nil || errBody.Code != "not_found" {
+		t.Fatalf("unexpected wrong method JSON body: %s", wrongMethod.Body.String())
+	}
+}

@@ -10,12 +10,11 @@ import (
 	"time"
 
 	"github.com/Antoinejr/hackathon-backend/internal/domain"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// NOTE: This package uses the standard library database/sql package with PostgreSQL-style
-// positional placeholders ($1, $2, ...). To run against a live PostgreSQL database without
-// changing these queries, import a database/sql driver (such as lib/pq or pgx/stdlib) in
-// main.go and pass the opened *sql.DB to NewSQLStore.
+// NOTE: This package uses database/sql with PostgreSQL-style positional placeholders
+// ($1, $2, ...) backed by the pgx/v5/stdlib driver registered in main.go.
 
 // SQLStore implements persistence using raw SQL queries over *sql.DB.
 type SQLStore struct {
@@ -761,6 +760,10 @@ func rollbackQuietly(tx *sql.Tx) {
 func isUniqueViolation(err error) bool {
 	if err == nil {
 		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "unique") || strings.Contains(msg, "23505")

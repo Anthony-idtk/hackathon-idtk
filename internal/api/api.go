@@ -105,7 +105,7 @@ func (a *Api) Server(port int16) *http.Server {
 
 func (a *Api) Routes() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /", a.greeting_handler)
+	mux.HandleFunc("GET /{$}", a.greeting_handler)
 
 	// Mobile app contract endpoints (Sections 1-4, 6)
 	mux.HandleFunc("POST /api/auth/sign-in", a.withSensitiveHeaders(a.signInHandler))
@@ -118,12 +118,22 @@ func (a *Api) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/offline/challenges", a.withSensitiveHeaders(a.createOfflineChallengeHandler))
 	mux.HandleFunc("POST /api/offline/verify", a.withSensitiveHeaders(a.verifyOfflineChallengeHandler))
 
+	// Fallback for unmatched routes or methods (returns JSON 404 instead of matching GET /).
+	mux.HandleFunc("/", a.notFoundHandler)
+
 	return mux
 }
 
 func (a *Api) greeting_handler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("Hello World"))
+}
+
+func (a *Api) notFoundHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	writeError(w, http.StatusNotFound, "not_found", "endpoint not found")
 }
 
 // MemoryRateLimiter is a thread-safe, stdlib-only sliding-window rate limiter.

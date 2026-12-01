@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"log"
 	"os"
 	"strconv"
@@ -10,17 +12,22 @@ import (
 
 	"github.com/Antoinejr/hackathon-backend/internal/api"
 	"github.com/Antoinejr/hackathon-backend/internal/db"
-	// NOTE: Import a database/sql PostgreSQL driver here (excluded now to keep zero external dependencies), e.g.:
-	// _ "github.com/lib/pq"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/joho/godotenv"
 )
 
 // Compile-time check ensuring SQLStore satisfies the HTTP API's Store interface.
 var _ api.Store = (*db.SQLStore)(nil)
 
 func main() {
+	// Load .env if present; ignore missing file so process-level env vars work in containers/prod.
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Fatalf("load .env: %v", err)
+	}
+
 	// NOTE: Required/optional environment variables:
 	// - PORT: HTTP listen port (default: 9090)
-	// - DATABASE_URL: PostgreSQL connection string passed to sql.Open("postgres", dsn)
+	// - DATABASE_URL: PostgreSQL connection string passed to sql.Open("pgx", dsn)
 	// - AUTH_HOST: Optional HTTPS hostname used when generating QR approval links
 	// - IDENTIKO_API_URL: Identiko sandbox base URL for server-side operator identity verification
 	// - IDENTIKO_API_KEY: Identiko sandbox X-API-Key header (backend-only secret; never expose to frontend)
@@ -37,12 +44,22 @@ func main() {
 
 	var store api.Store
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
-		// Replace "postgres" with your registered database/sql driver name once imported above.
-		sqlDB, err := sql.Open("postgres", dsn)
+		sqlDB, err := sql.Open("pgx", dsn)
 		if err != nil {
 			log.Fatalf("open database: %v", err)
 		}
 		defer sqlDB.Close()
+
+		sqlDB.SetMaxOpenConns(25)
+		sqlDB.SetMaxIdleConns(5)
+		sqlDB.SetConnMaxLifetime(30 * time.Minute)
+
+		pingCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := sqlDB.PingContext(pingCtx); err != nil {
+			log.Fatalf("ping database: %v", err)
+		}
+
 		store = db.NewSQLStore(sqlDB)
 	} else {
 		log.Println("WARNING: DATABASE_URL not set; API endpoints will return 503 until configured")
